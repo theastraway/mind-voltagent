@@ -376,6 +376,69 @@ describe('MindStorageAdapter', () => {
     expect(onError).toHaveBeenCalled();
   });
 
+  it('queues writes made while MIND is down and replays them in order when it is back', async () => {
+    const mind = fakeMind();
+    const onError = vi.fn();
+    const a = adapter(mind, { onError });
+    mind.setFail(true);
+    await a.createConversation({ id: 'c1', resourceId: 'agent', userId: 'u1', title: 'Outage', metadata: {} });
+    await a.addMessage(msg('m1', 'user', 'one'), 'u1', 'c1');
+    await a.addMessage(msg('m2', 'assistant', 'two'), 'u1', 'c1');
+    expect(a.pendingWrites).toBe(3);
+    expect(onError.mock.calls.map(c => c[1])).toContain('mirror to MIND');
+
+    mind.setFail(false);
+    // the next write to the conversation carries the queued events first
+    await a.addMessage(msg('m3', 'user', 'three'), 'u1', 'c1');
+    expect(a.pendingWrites).toBe(0);
+    const session = [...mind.sessions.values()][0];
+    expect(session.messages.map(m => m.content)).toEqual(['Conversation started: Outage', 'one', 'two', 'three']);
+
+    // and a cold start restores everything, including what was written during the outage
+    const restored = await adapter(mind).getMessages('u1', 'c1');
+    expect(restored.map(m => m.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('flush() retries queued writes and reports what is still pending', async () => {
+    const mind = fakeMind();
+    const a = adapter(mind, { onError: () => {} });
+    mind.setFail(true);
+    await a.createConversation({ id: 'c1', resourceId: 'agent', userId: 'u1', title: 'T', metadata: {} });
+    await a.setWorkingMemory({ userId: 'u1', scope: 'user', content: 'offline notes' });
+    expect(a.pendingWrites).toBe(2);
+    expect(await a.flush()).toBe(2);
+    // the newest working memory is served locally until it reaches MIND
+    expect(await a.getWorkingMemory({ userId: 'u1', scope: 'user' })).toBe('offline notes');
+    mind.setFail(false);
+    expect(await a.flush()).toBe(0);
+    expect([...mind.entries.values()].map(e => e.content)).toEqual(['offline notes']);
+    expect([...mind.sessions.values()][0].messages).toHaveLength(1);
+  });
+
+  it('caps the queue per conversation and reports dropped events', async () => {
+    const mind = fakeMind();
+    const onError = vi.fn();
+    const a = adapter(mind, { onError, maxPendingPerConversation: 2 });
+    mind.setFail(true);
+    for (let i = 1; i <= 4; i++) await a.addMessage(msg(`m${i}`, 'user', `n${i}`), 'u1', 'c1');
+    expect(a.pendingWrites).toBe(2);
+    expect(onError.mock.calls.map(c => c[1])).toContain('queue MIND writes');
+    mind.setFail(false);
+    await a.flush();
+    expect([...mind.sessions.values()][0].messages.map(m => m.content)).toEqual(['n3', 'n4']);
+  });
+
+  it('setWorkingMemory does not throw when MIND is down (unless strict)', async () => {
+    const mind = fakeMind();
+    mind.setFail(true);
+    const onError = vi.fn();
+    await expect(adapter(mind, { onError }).setWorkingMemory({ userId: 'u1', scope: 'user', content: 'x' })).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalled();
+    const strict = adapter(mind, { strict: true });
+    await expect(strict.setWorkingMemory({ userId: 'u1', scope: 'user', content: 'x' })).rejects.toBeInstanceOf(MindApiError);
+    expect(strict.pendingWrites).toBe(0);
+  });
+
   it('strict mode throws MIND errors', async () => {
     const mind = fakeMind();
     mind.setFail(true);
