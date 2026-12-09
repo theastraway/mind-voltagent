@@ -37,13 +37,24 @@ export interface MindStorageAdapterOptions extends MindConfig {
   /** Tags on mirrored sessions and working-memory entries. Default `['voltagent']`. */
   tags?: string[];
   /**
-   * Throw when a MIND write or read fails. Default false: the cache keeps the agent running
-   * and the error goes to `onError`.
+   * Throw when a MIND write or read fails. Default false: the cache keeps the agent running,
+   * the failed write is queued for retry, and the error goes to `onError`. In strict mode
+   * nothing is queued: the error is thrown to the caller, which owns the retry.
    */
   strict?: boolean;
-  /** Called with every MIND error that is not thrown. Default `console.warn`. */
+  /**
+   * Called with every MIND error that is not thrown. Default `console.warn`. This is an
+   * adapter option, separate from the agent's `hooks.onError`.
+   */
   onError?: (error: unknown, operation: string) => void;
+  /**
+   * Most queued log events kept per conversation while MIND is unreachable. Older events are
+   * dropped first and reported to `onError`. Default 1000.
+   */
+  maxPendingPerConversation?: number;
 }
+
+type LogItem = { event: LogEvent; role?: AgentSessionMessageInput['role']; text: string };
 
 /** Event kinds written into the MIND session log (in `meta.voltagent`). */
 type LogEvent =
@@ -155,6 +166,11 @@ export class MindStorageAdapter implements StorageAdapter {
   private readonly hydrated = new Map<string, Promise<void>>();
   private readonly mirrored = new Map<string, string>();
   private readonly wmIds = new Map<string, string[]>();
+  /** Log events whose MIND write failed, per conversation, in order. Retried on the next write or `flush()`. */
+  private readonly pendingLog = new Map<string, { items: LogItem[]; title?: string }>();
+  /** Working-memory writes that failed, by entry title. Retried on the next write or `flush()`. */
+  private readonly logChain = new Map<string, Promise<void>>();
+  private readonly pendingWm = new Map<string, { content: string; tags: string[] }>();
 
   constructor(options: MindStorageAdapterOptions = {}) {
     this.opts = options;
@@ -197,18 +213,61 @@ export class MindStorageAdapter implements StorageAdapter {
     return p;
   }
 
-  private async log(conversationId: string, entries: Array<{ event: LogEvent; role?: AgentSessionMessageInput['role']; text: string }>, title?: string) {
-    if (!this.mirror || !entries.length) return;
+  /** Writes to one conversation's MIND log run one at a time, so a retry never races a new write. */
+  private log(conversationId: string, entries: LogItem[], title?: string): Promise<void> {
+    const prev = this.logChain.get(conversationId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(() => this.writeLog(conversationId, entries, title));
+    const tail = next.catch(() => undefined);
+    this.logChain.set(conversationId, tail);
+    void tail.then(() => {
+      if (this.logChain.get(conversationId) === tail) this.logChain.delete(conversationId);
+    });
+    return next;
+  }
+
+  private async writeLog(conversationId: string, entries: LogItem[], title?: string) {
+    if (!this.mirror) return;
+    const queued = this.pendingLog.get(conversationId);
+    if (!entries.length && !queued) return;
+    // Failed writes from earlier calls go first, so the MIND log keeps its order.
+    const items = [...(queued?.items ?? []), ...entries];
+    const useTitle = title ?? queued?.title;
     try {
-      const sid = await this.sessionFor(conversationId, title);
+      const sid = await this.sessionFor(conversationId, useTitle);
       await this.client.appendSession(
         sid,
-        entries.map(e => ({ role: e.role ?? 'system', content: e.text || '(empty)', meta: { [META_KEY]: e.event } })),
-        title,
+        items.map(e => ({ role: e.role ?? 'system', content: e.text || '(empty)', meta: { [META_KEY]: e.event } })),
+        useTitle,
       );
+      this.pendingLog.delete(conversationId);
     } catch (e) {
+      if (!this.opts.strict) {
+        const max = Math.max(1, this.opts.maxPendingPerConversation ?? 1000);
+        const dropped = items.length > max ? items.length - max : 0;
+        this.pendingLog.set(conversationId, { items: items.slice(dropped), ...(useTitle ? { title: useTitle } : {}) });
+        if (dropped) this.fail(new Error(`dropped ${dropped} queued event(s) for conversation ${conversationId}`), 'queue MIND writes');
+      }
       this.fail(e, 'mirror to MIND');
     }
+  }
+
+  /** Number of MIND writes waiting for retry (log events plus working-memory writes). */
+  get pendingWrites(): number {
+    let n = this.pendingWm.size;
+    for (const q of this.pendingLog.values()) n += q.items.length;
+    return n;
+  }
+
+  /**
+   * Retry every MIND write that failed while MIND was unreachable. Writes are also retried
+   * automatically on the next write to the same conversation or working memory. Call this
+   * before shutdown: queued writes live in process memory and are lost if the process exits.
+   * Resolves to the number of writes still pending.
+   */
+  async flush(): Promise<number> {
+    for (const id of [...this.pendingLog.keys()]) await this.log(id, []);
+    for (const [title, w] of [...this.pendingWm]) await this.writeWorkingMemory(title, w.content, w.tags);
+    return this.pendingWrites;
   }
 
   /** Read every log message of a conversation's MIND session, oldest first. */
@@ -393,6 +452,12 @@ export class MindStorageAdapter implements StorageAdapter {
   async getWorkingMemory(params: { conversationId?: string; userId?: string; scope: WorkingMemoryScope }): Promise<string | null> {
     if (this.opts.workingMemory === false) return this.cache.getWorkingMemory(params);
     const title = workingMemoryTitle(params.scope, params);
+    const pending = this.pendingWm.get(title);
+    if (pending) {
+      // The newest version never reached MIND; retry it and serve the local copy meanwhile.
+      await this.writeWorkingMemory(title, pending.content, pending.tags);
+      return pending.content;
+    }
     try {
       for (const e of await this.findWorkingMemory(title)) {
         const id = (e.entry_id ?? e.id) as string;
@@ -417,18 +482,29 @@ export class MindStorageAdapter implements StorageAdapter {
     if (this.opts.workingMemory === false) return this.cache.setWorkingMemory(params);
     const title = workingMemoryTitle(params.scope, params);
     await this.cache.setWorkingMemory(params);
-    const old = await this.findWorkingMemory(title).catch(() => [] as EntryResponse[]);
-    // MIND entries are immutable over the API: write the new version, then remove the old ones.
-    const created = await this.client.createEntry({
-      title,
-      content: params.content,
-      tags: [...new Set([...(this.opts.tags ?? ['voltagent']), WORKING_MEMORY_TAG])],
-    });
-    const newId = (created?.entry_id ?? created?.id) as string;
-    this.wmIds.set(title, newId ? [newId] : []);
-    for (const e of old) {
-      const id = (e.entry_id ?? e.id) as string;
-      if (id && id !== newId) await this.client.deleteEntry(id).catch(err => this.fail(err, 'delete old working memory'));
+    await this.writeWorkingMemory(title, params.content, [
+      ...new Set([...(this.opts.tags ?? ['voltagent']), WORKING_MEMORY_TAG]),
+    ]);
+  }
+
+  /** Write one working-memory version to MIND; on failure keep it queued (newest version wins). */
+  private async writeWorkingMemory(title: string, content: string, tags: string[]): Promise<void> {
+    let newId: string;
+    try {
+      const old = await this.findWorkingMemory(title).catch(() => [] as EntryResponse[]);
+      // MIND entries are immutable over the API: write the new version, then remove the old ones.
+      const created = await this.client.createEntry({ title, content, tags });
+      newId = (created?.entry_id ?? created?.id) as string;
+      this.wmIds.set(title, newId ? [newId] : []);
+      // Only clear the queue if no newer version was queued while this write was in flight.
+      if (this.pendingWm.get(title)?.content === content) this.pendingWm.delete(title);
+      for (const e of old) {
+        const id = (e.entry_id ?? e.id) as string;
+        if (id && id !== newId) await this.client.deleteEntry(id).catch(err => this.fail(err, 'delete old working memory'));
+      }
+    } catch (e) {
+      if (!this.opts.strict) this.pendingWm.set(title, { content, tags });
+      this.fail(e, 'write working memory to MIND');
     }
   }
 
@@ -436,7 +512,14 @@ export class MindStorageAdapter implements StorageAdapter {
     await this.cache.deleteWorkingMemory(params);
     if (this.opts.workingMemory === false) return;
     const title = workingMemoryTitle(params.scope, params);
-    const found = await this.findWorkingMemory(title);
+    this.pendingWm.delete(title);
+    let found: EntryResponse[];
+    try {
+      found = await this.findWorkingMemory(title);
+    } catch (e) {
+      this.fail(e, 'delete working memory');
+      return;
+    }
     for (const e of found) await this.client.deleteEntry((e.entry_id ?? e.id) as string).catch(err => this.fail(err, 'delete working memory'));
     this.wmIds.delete(title);
   }

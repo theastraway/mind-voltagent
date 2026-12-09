@@ -1,6 +1,6 @@
 {
   "name": "@astramindapp/voltagent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MIND long-term memory for VoltAgent: a StorageAdapter that keeps conversations and working memory in MIND, a MindRetriever for recall, and mind_remember / mind_query / mind_context tools.",
   "type": "module",
   "main": "./dist/index.js",
