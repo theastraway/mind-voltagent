@@ -1,0 +1,68 @@
+{
+  "name": "@astramindapp/voltagent",
+  "version": "0.1.0",
+  "description": "MIND long-term memory for VoltAgent: a StorageAdapter that keeps conversations and working memory in MIND, a MindRetriever for recall, and mind_remember / mind_query / mind_context tools.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "rm -rf dist && tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
+    "test": "vitest run test/unit.test.ts",
+    "test:live": "vitest run test/live.test.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "voltagent",
+    "voltagent-memory",
+    "storage-adapter",
+    "retriever",
+    "tools",
+    "ai",
+    "agents",
+    "memory",
+    "agent-memory",
+    "knowledge-graph",
+    "mind",
+    "llm"
+  ],
+  "homepage": "https://github.com/theastraway/mind-voltagent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/theastraway/mind-voltagent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/theastraway/mind-voltagent/issues"
+  },
+  "author": "Astra AI <https://m-i-n-d.ai>",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "@voltagent/core": ">=2.0.0 <3.0.0",
+    "ai": "^6.0.0",
+    "zod": "^3.25.0 || ^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@voltagent/core": "^2.11.1",
+    "ai": "^6.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "zod": "^4.6.7"
+  }
+}
