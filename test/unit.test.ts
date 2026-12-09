@@ -415,6 +415,45 @@ describe('MindStorageAdapter', () => {
     expect([...mind.sessions.values()][0].messages).toHaveLength(1);
   });
 
+  it('a newer working memory that reaches MIND drops an older queued one', async () => {
+    const mind = fakeMind();
+    const a = adapter(mind, { onError: () => {} });
+    mind.setFail(true);
+    await a.setWorkingMemory({ userId: 'u1', scope: 'user', content: 'old' });
+    expect(a.pendingWrites).toBe(1);
+    mind.setFail(false);
+    await a.setWorkingMemory({ userId: 'u1', scope: 'user', content: 'new' });
+    expect(a.pendingWrites).toBe(0);
+    expect(await a.flush()).toBe(0);
+    expect(await a.getWorkingMemory({ userId: 'u1', scope: 'user' })).toBe('new');
+    expect([...mind.entries.values()].map(e => e.content)).toEqual(['new']);
+  });
+
+  it('an older working-memory write that fails after a newer one succeeds is not queued', async () => {
+    const mind = fakeMind();
+    // Hold the first entry write until the second has gone through, then fail it.
+    let release!: () => void;
+    const held = new Promise<void>(r => (release = r));
+    let posts = 0;
+    const fetchFn = (async (url: string | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(url).endsWith('/entries') && ++posts === 1) {
+        await held;
+        return new Response(JSON.stringify({ detail: 'boom' }), { status: 500 });
+      }
+      return mind.fetch(url, init);
+    }) as typeof fetch;
+    const a = new MindStorageAdapter({ apiKey: 'mind_test', fetch: fetchFn, onError: () => {} });
+    const first = a.setWorkingMemory({ userId: 'u1', scope: 'user', content: 'old' });
+    const second = a.setWorkingMemory({ userId: 'u1', scope: 'user', content: 'new' });
+    await new Promise(r => setTimeout(r, 20));
+    release();
+    await Promise.all([first, second]);
+    expect(a.pendingWrites).toBe(0);
+    expect(await a.flush()).toBe(0);
+    expect(await a.getWorkingMemory({ userId: 'u1', scope: 'user' })).toBe('new');
+    expect([...mind.entries.values()].map(e => e.content)).toEqual(['new']);
+  });
+
   it('caps the queue per conversation and reports dropped events', async () => {
     const mind = fakeMind();
     const onError = vi.fn();
