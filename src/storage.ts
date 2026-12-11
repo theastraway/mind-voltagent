@@ -275,6 +275,8 @@ export class MindStorageAdapter implements StorageAdapter {
    * Resolves to the number of writes still pending.
    */
   async flush(): Promise<number> {
+    // Let writes already in flight settle first: one that fails now enters the queue and is retried below.
+    await Promise.all([...this.logChain.values(), ...this.wmChain.values()]);
     for (const id of [...this.pendingLog.keys()]) await this.log(id, []);
     for (const title of [...this.pendingWm.keys()]) await this.retryWorkingMemory(title);
     return this.pendingWrites;
@@ -342,17 +344,28 @@ export class MindStorageAdapter implements StorageAdapter {
     await this.cache.addMessages(messages, userId, conversationId, context);
     const now = new Date().toISOString();
     const entries = [];
+    const previous = new Map<string, string | undefined>();
     for (const message of messages) {
       const text = uiMessageText(message);
       const key = `${conversationId}:${message.id}`;
       // Streaming saves the same message id several times; only log real changes.
       if (this.mirrored.get(key) === text && text) continue;
+      if (!previous.has(key)) previous.set(key, this.mirrored.get(key));
       this.mirrored.set(key, text);
       const role: AgentSessionMessageInput['role'] =
         message.role === 'user' || message.role === 'assistant' ? message.role : 'system';
       entries.push({ event: { kind: 'message', userId, message, createdAt: now } as LogEvent, role, text });
     }
-    await this.log(conversationId, entries);
+    try {
+      await this.log(conversationId, entries);
+    } catch (e) {
+      // Strict mode: nothing was queued, so forget these messages were sent and let a retry send them.
+      for (const [key, text] of previous) {
+        if (text === undefined) this.mirrored.delete(key);
+        else this.mirrored.set(key, text);
+      }
+      throw e;
+    }
   }
 
   async getMessages(userId: string, conversationId: string, options?: GetMessagesOptions, context?: Ctx): Promise<StoredMessage[]> {

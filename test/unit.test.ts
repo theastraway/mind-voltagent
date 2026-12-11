@@ -454,6 +454,45 @@ describe('MindStorageAdapter', () => {
     expect([...mind.entries.values()].map(e => e.content)).toEqual(['new']);
   });
 
+  it('flush() waits for a write already in flight, so a late failure is reported', async () => {
+    const mind = fakeMind();
+    let release!: () => void;
+    const held = new Promise<void>(r => (release = r));
+    let hold = false;
+    const fetchFn = (async (url: string | URL, init?: RequestInit) => {
+      if (hold && init?.method === 'POST' && /\/agent-sessions\/[^/]+\/append$/.test(String(url))) {
+        hold = false;
+        await held;
+        return new Response(JSON.stringify({ detail: 'boom' }), { status: 500 });
+      }
+      return mind.fetch(url, init);
+    }) as typeof fetch;
+    const a = new MindStorageAdapter({ apiKey: 'mind_test', fetch: fetchFn, onError: () => {} });
+    await a.createConversation({ id: 'c1', resourceId: 'agent', userId: 'u1', title: 'T', metadata: {} });
+    hold = true;
+    const write = a.addMessage(msg('m1', 'user', 'in flight'), 'u1', 'c1');
+    await new Promise(r => setTimeout(r, 20));
+    const flushed = a.flush();
+    release();
+    await write;
+    // the in-flight write failed after flush() started; flush() waited for it and retried it
+    expect(await flushed).toBe(0);
+    expect(a.pendingWrites).toBe(0);
+    expect([...mind.sessions.values()][0].messages.map(m => m.content)).toEqual(['Conversation started: T', 'in flight']);
+  });
+
+  it('strict mode: retrying a failed message write sends it again', async () => {
+    const mind = fakeMind();
+    const a = adapter(mind, { strict: true });
+    await a.createConversation({ id: 'c1', resourceId: 'agent', userId: 'u1', title: 'T', metadata: {} });
+    mind.setFail(true);
+    await expect(a.addMessage(msg('m1', 'user', 'hello'), 'u1', 'c1')).rejects.toBeInstanceOf(MindApiError);
+    expect(a.pendingWrites).toBe(0);
+    mind.setFail(false);
+    await a.addMessage(msg('m1', 'user', 'hello'), 'u1', 'c1');
+    expect([...mind.sessions.values()][0].messages.map(m => m.content)).toEqual(['Conversation started: T', 'hello']);
+  });
+
   it('caps the queue per conversation and reports dropped events', async () => {
     const mind = fakeMind();
     const onError = vi.fn();
