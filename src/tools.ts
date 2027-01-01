@@ -55,7 +55,7 @@ export function clientResolver(config: MindConfig = {}) {
     const apiKey = config.apiKey ?? env('MIND_API_KEY');
     if (!apiKey) {
       throw new Error(
-        'MIND API key missing: pass { apiKey }, set MIND_API_KEY, or put "mindApiKey" in the operation context. Create a key at https://m-i-n-d.ai/developer',
+        'MIND API key missing: pass { apiKey }, set MIND_API_KEY, or put "mindApiKey" in the operation context. Create a key at https://docs.m-i-n-d.ai',
       );
     }
     cached = new MindClient({ ...config, apiKey, baseUrl: config.baseUrl ?? env('MIND_BASE_URL') });
