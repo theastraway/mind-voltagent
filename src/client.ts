@@ -1,5 +1,5 @@
 /**
- * Minimal client for the MIND Developer REST API (https://m-i-n-d.ai/developer).
+ * Minimal client for the MIND Developer REST API (https://docs.m-i-n-d.ai).
  * Shared with @astramindapp/ai-sdk, mastra, openai-agents and langchain (github.com/theastraway).
  * Endpoint shapes follow the official MIND MCP server (github.com/theastraway/MIND_mcp).
  */
@@ -144,7 +144,7 @@ export class MindClient {
 
   constructor(options: MindClientOptions) {
     if (!options?.apiKey) {
-      throw new Error('MIND apiKey is required. Create one at https://m-i-n-d.ai/developer');
+      throw new Error('MIND apiKey is required. Create one at https://docs.m-i-n-d.ai');
     }
     this.apiKey = options.apiKey;
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');

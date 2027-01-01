@@ -171,7 +171,7 @@ await agent.generateText(input, {
 
 ## Links
 
-- MIND developer docs and API keys: [m-i-n-d.ai/developer](https://m-i-n-d.ai/developer)
+- MIND developer docs and API keys: [docs.m-i-n-d.ai](https://docs.m-i-n-d.ai)
 - VoltAgent memory docs: [voltagent.dev/docs/agents/memory/overview](https://voltagent.dev/docs/agents/memory/overview/)
 - MIND MCP server, for VoltAgent's MCP support: [@astramindapp/mcp-server](https://www.npmjs.com/package/@astramindapp/mcp-server)
 - MIND for the Vercel AI SDK: [@astramindapp/ai-sdk](https://www.npmjs.com/package/@astramindapp/ai-sdk)
